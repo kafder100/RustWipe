@@ -1,6 +1,6 @@
 {
   "name": "rust-autowipe",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "displayName": "Rust AutoWipe",
   "description": "Автовайпы Rust для конкретного сервера: вкладка у серверов с шаблоном Rust, расписание (неделя / первый четверг / день месяца / интервал), выбор каталогов и файлов с управлением списком, ротация сида и размера карты (WORLD_SEED / WORLD_SIZE), предупреждения в чате за несколько минут до вайпа (настройка), остановка и запуск сервера, история запусков с раскрытием по шагам.",
   "author": "H1NZON",
@@ -43,7 +43,7 @@
     "apiKey": {
       "type": "password",
       "default": "",
-      "description": "API-ключ панели с правами server.read, server.start, server.stop и admin.write (console.write — если нужны команды в консоль). Создаётся в Admin → Access Control → API Keys."
+      "description": "API-ключ панели с правами server.read, server.start, server.stop (server.startup — для сида и размера карты, console.write — для команд и предупреждений в чат). admin.write не нужен: с Catalyst 1.103 это право выведено из обихода. Создаётся в Admin → Access Control → API Keys."
     },
     "schedulerEnabled": {
       "type": "boolean",
