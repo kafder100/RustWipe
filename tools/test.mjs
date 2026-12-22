@@ -665,6 +665,98 @@ await test('админ панели проходит к любому серве�
   assert.equal(status.result.data.server.id, 'srv1');
 });
 
+// Catalyst 1.103: admin.write — устаревшее право, новым ролям и ключам его не
+// выдать. Признак админа — право настроек панели settings.write (у полного
+// админа оно есть и после миграции на RBAC, и в старых панелях, где admin.write
+// удовлетворяет любому праву).
+await test('админ панели определяется по settings.write, без admin.write', async () => {
+  const server = { id: 'srv1', uuid: 'u', nodeId: 'n', ownerId: 'owner_1', name: 'Rust', status: 'stopped' };
+  const { ctx, routes } = makeContext({
+    tunnel: makeTunnel(),
+    servers: [server],
+    userId: 'admin_2',
+    perms: ['settings.write'],
+  });
+  await plugin.onLoad(ctx);
+
+  const status = await callRoute(routes, 'GET', '/servers/:serverId/status', {
+    params: { serverId: 'srv1' },
+  });
+  assert.equal(status.result.success, true);
+  assert.equal(status.result.data.permissions.canManage, true);
+});
+
+// Панели Catalyst 1.96+ помечают старые пути /api/... заголовками Deprecation
+// и Link: </api/v1/...>; rel="successor-version". Плагин переходит на /api/v1
+// после первого такого ответа, а старые панели (без заголовков) остаются на /api.
+await test('REST панели: /api → /api/v1 по заголовкам ответа, старые панели на /api', async () => {
+  const api = await import('../rust-autowipe/backend/lib/api.js');
+  const base = `https://panel-v1-${Date.now()}.test`;
+  assert.equal(api.apiPrefix(base), '/api');
+  api.noteApiVersion(base, {
+    headers: {
+      get: (name) =>
+        name.toLowerCase() === 'deprecation'
+          ? 'true'
+          : name.toLowerCase() === 'link'
+            ? '</api/v1/servers>; rel="successor-version"'
+            : null,
+    },
+  });
+  assert.equal(api.apiPrefix(base), '/api/v1');
+  assert.equal(api.panelApiUrl(base, '/servers/srv1'), `${base}/api/v1/servers/srv1`);
+
+  const legacyBase = `https://panel-legacy-${Date.now()}.test`;
+  api.noteApiVersion(legacyBase, { headers: { get: () => null } });
+  assert.equal(api.apiPrefix(legacyBase), '/api');
+  assert.equal(api.panelApiUrl(legacyBase, '/servers/srv1'), `${legacyBase}/api/servers/srv1`);
+});
+
+await test('REST панели: после ответа с Link плагин переходит на /api/v1', async () => {
+  const server = { id: 'srv1', uuid: 'u', nodeId: 'n', ownerId: 'owner_1', name: 'Rust', status: 'stopped' };
+  const base = `https://panel-v1-flow-${Date.now()}.test`;
+  const { ctx, routes } = makeContext({
+    tunnel: makeTunnel(),
+    config: { apiKey: 'k', panelUrl: base },
+    servers: [server],
+    userId: 'sub_1',
+    perms: [],
+  });
+  await plugin.onLoad(ctx);
+  const urls = [];
+  const v1Headers = {
+    get: (name) =>
+      name.toLowerCase() === 'deprecation'
+        ? 'true'
+        : name.toLowerCase() === 'link'
+          ? '</api/v1/servers/srv1>; rel="successor-version"'
+          : null,
+  };
+  globalThis.fetch = async (url) => {
+    urls.push(String(url));
+    const json = (data) => ({
+      ok: true,
+      status: 200,
+      headers: v1Headers,
+      text: async () => JSON.stringify({ success: true, data }),
+    });
+    if (String(url).endsWith('/permissions')) {
+      return json([{ userId: 'sub_1', permissions: ['server.read'] }]);
+    }
+    if (String(url).endsWith('/servers/srv1')) {
+      return json({ id: 'srv1', template: { name: 'Rust' } });
+    }
+    return { ok: false, status: 404, headers: v1Headers, text: async () => '' };
+  };
+  const status = await callRoute(routes, 'GET', '/servers/:serverId/status', {
+    params: { serverId: 'srv1' },
+  });
+  assert.equal(status.result.success, true);
+  assert.equal(urls.length, 2);
+  assert.ok(urls[0].endsWith('/api/servers/srv1/permissions'), urls[0]);
+  assert.ok(urls[1].endsWith('/api/v1/servers/srv1'), urls[1]);
+});
+
 // Субпользователя плагин ищет в списке доступа сервера, который читает своим
 // API-ключом. Cookie пользователя никуда не пересылаются: раньше ответ «сервер
 // виден» по его cookie пропускал и человека с глобальным server.read.

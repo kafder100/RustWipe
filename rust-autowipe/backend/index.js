@@ -6,10 +6,12 @@
  * серверная (frontend: location 'server' + templateFilter по шаблону Rust).
  *
  * Доступ к серверу проверяется отдельно от прав плагина:
- *  - админ панели (admin.write / *);
+ *  - админ панели (settings.write — право настроек панели; его получает полный
+ *    админ, и его удовлетворяют `*` и старый admin.write; см. isPanelAdmin);
  *  - владелец сервера (servers.ownerId);
  *  - субпользователь — тот, кто есть в списке доступа сервера в панели
- *    (GET /api/servers/:id/permissions, запрос ключом плагина из настроек)
+ *    (GET /api/v1/servers/:id/permissions — на старых панелях /api/…,
+ *    запрос ключом плагина из настроек)
  *    и у кого там есть server.read. Cookie и ключи пользователя плагин
  *    никуда не пересылает.
  *
@@ -20,7 +22,12 @@
  * админы и владельцы серверов).
  */
 
-import { createPanelClient, resolvePanelBase } from './lib/api.js';
+import {
+  createPanelClient,
+  resolvePanelBase,
+  panelApiUrl,
+  noteApiVersion,
+} from './lib/api.js';
 import { expandTargets, listDirectory } from './lib/glob-walk.js';
 import { normalizePath, parentPath } from './lib/glob.js';
 import { describeMap } from './lib/mapgen.js';
@@ -129,6 +136,25 @@ function hasPerm(ctx, request, token) {
   }
 }
 
+/**
+ * Админ панели. С Catalyst 1.103 право `admin.write` выведено из обихода
+ * (признаётся только на один релиз совместимости), и новым ролям и API-ключам
+ * его не выдать. Надёжный признак — право настроек панели `settings.write`:
+ * - Catalyst 1.103+: полный админ получает его при миграции на RBAC
+ *   (admin.write раскладывается на все права панели), суперюзер `*` тоже
+ *   проходит; владельцам серверов и субпользователям оно не выдаётся;
+ * - Catalyst 1.80–1.102: отдельного `settings.write` в списке прав нет, но
+ *   прежний hasPermission считает `admin.write` и `*` удовлетворяющими любому
+ *   конкретному праву — проверка работает и там.
+ * `admin.write` оставлен запасной проверкой для старых панелей и старых
+ * ключей, у которых в правах он ещё записан.
+ */
+function isPanelAdmin(ctx, request) {
+  const perms = Array.isArray(request?.user?.permissions) ? request.user.permissions : [];
+  if (perms.includes('*')) return true;
+  return hasPerm(ctx, request, 'settings.write') || hasPerm(ctx, request, 'admin.write');
+}
+
 function userIdOf(ctx, request) {
   try {
     return typeof ctx.getUserId === 'function' ? ctx.getUserId(request) : null;
@@ -151,14 +177,17 @@ async function loadServer(ctx, serverId) {
  * GET к API панели ключом плагина из настроек. Ответ засчитывается, только
  * если это 200 с JSON { success: true }: переходы (redirect) не выполняются,
  * страница входа с кодом 200 — не ответ панели.
+ * Путь — без префикса версии (`/servers/...`): его добавляет panelApiUrl, а
+ * версия (/api или /api/v1) выбирается по заголовкам ответа панели.
  * @returns {Promise<{ok: true, data: any} | {ok: false, noKey?: true, reason: string}>}
  */
 async function panelGet(ctx, path) {
   const key = String(ctx.getConfig('apiKey') ?? '').trim();
   if (!key) return { ok: false, noKey: true, reason: 'не задан API-ключ панели' };
+  const base = resolvePanelBase(ctx);
   let response;
   try {
-    response = await fetch(`${resolvePanelBase(ctx)}${path}`, {
+    response = await fetch(panelApiUrl(base, path), {
       headers: { authorization: `Bearer ${key}` },
       redirect: 'manual',
       signal: AbortSignal.timeout(5000),
@@ -166,6 +195,7 @@ async function panelGet(ctx, path) {
   } catch (error) {
     return { ok: false, reason: `панель не ответила: ${message(error)}` };
   }
+  noteApiVersion(base, response);
   if (response.status !== 200) return { ok: false, reason: `панель ответила кодом ${response.status}` };
   let json = null;
   try {
@@ -179,13 +209,14 @@ async function panelGet(ctx, path) {
 
 /**
  * Субпользователь — тот, чей userId есть в списке доступа сервера
- * (GET /api/servers/:id/permissions). Список читается ключом плагина:
+ * (GET /api/v1/servers/:id/permissions; на старых панелях /api/... —
+ * префикс выбирает panelApiUrl). Список читается ключом плагина:
  * ответ панели «сервер виден» сам по себе доступом не считается — его
  * получает и человек с глобальной ролью server.read на чужом сервере.
  */
 async function subuserAccess(ctx, serverId, userId) {
   if (!userId) return { ok: false };
-  const answer = await panelGet(ctx, `/api/servers/${encodeURIComponent(serverId)}/permissions`);
+  const answer = await panelGet(ctx, `/servers/${encodeURIComponent(serverId)}/permissions`);
   if (!answer.ok) {
     return {
       ok: false,
@@ -214,7 +245,7 @@ async function subuserAccess(ctx, serverId, userId) {
  * @returns {Promise<{rust: true} | {rust: false, error: string} | {rust: null, reason: string}>}
  */
 async function rustTemplate(ctx, serverId) {
-  const answer = await panelGet(ctx, `/api/servers/${encodeURIComponent(serverId)}`);
+  const answer = await panelGet(ctx, `/servers/${encodeURIComponent(serverId)}`);
   if (!answer.ok) return { rust: null, reason: answer.reason };
   const data = answer.data;
   if (!data || String(data.id) !== String(serverId)) return { rust: null, reason: 'панель вернула не тот сервер' };
@@ -239,7 +270,7 @@ async function serverAccess(ctx, request, serverId) {
   if (server.suspendedAt) return { ok: false, status: 403, error: 'Сервер приостановлен' };
 
   const userId = userIdOf(ctx, request);
-  const isAdmin = hasPerm(ctx, request, 'admin.write');
+  const isAdmin = isPanelAdmin(ctx, request);
   const isOwner = Boolean(userId && server.ownerId && String(server.ownerId) === String(userId));
 
   if (!isAdmin && !isOwner) {
